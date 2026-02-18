@@ -1,0 +1,21 @@
+name: flutter_windows_ime_helper
+description: >
+  Fixes IME candidate window position for Sogou and other third-party
+  input methods on Flutter Windows, by implementing IMR_QUERYCHARPOSITION
+  via Win32 window subclassing.
+version: 0.1.0
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+  flutter: '>=3.10.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      windows:
+        pluginClass: FlutterWindowsImeHelperPlugin
+        fileName: flutter_windows_ime_helper_plugin.h
