@@ -80,31 +80,74 @@ LRESULT CALLBACK FlutterWindowsImeHelperPlugin::SubclassProc(
   auto* plugin =
       reinterpret_cast<FlutterWindowsImeHelperPlugin*>(dwRefData);
 
+  // 组字开始：快照当前缓存中的光标坐标作为锚点。
+  // 后续 composing 区扩展时锚点不变，候选框固定在第一个字母处。
+  if (msg == WM_IME_STARTCOMPOSITION) {
+    plugin->is_composing_ = true;
+    if (!plugin->char_rect_cache_.empty()) {
+      const RECT& r = plugin->char_rect_cache_.begin()->second;
+      plugin->composing_anchor_ = {r.left, r.top};
+      ImeLog("WM_IME_STARTCOMPOSITION anchor=(%ld,%ld)", r.left, r.top);
+    } else {
+      // 缓存还没有数据（极少数情况），用系统光标兜底
+      POINT caret = {};
+      if (::GetCaretPos(&caret)) {
+        ::ClientToScreen(hwnd, &caret);
+        plugin->composing_anchor_ = caret;
+      }
+      ImeLog("WM_IME_STARTCOMPOSITION anchor fallback=(%ld,%ld)",
+             plugin->composing_anchor_.x, plugin->composing_anchor_.y);
+    }
+  }
+
+  // 组字结束：清除锚点
+  if (msg == WM_IME_ENDCOMPOSITION) {
+    plugin->is_composing_ = false;
+    plugin->composing_anchor_ = {};
+    ImeLog("WM_IME_ENDCOMPOSITION anchor cleared");
+  }
+
   if (msg == WM_IME_REQUEST && wp == IMR_QUERYCHARPOSITION) {
     auto* cp = reinterpret_cast<IMECHARPOSITION*>(lp);
 
     // Guard against older IMEs passing an undersized struct
     if (cp && cp->dwSize >= sizeof(IMECHARPOSITION)) {
       // Document area: Flutter window client rect in screen coordinates.
-      // Computed once and used by both the cache-hit and fallback paths.
       RECT doc;
       ::GetClientRect(hwnd, &doc);
       ::MapWindowPoints(hwnd, nullptr,
                         reinterpret_cast<LPPOINT>(&doc), 2);
 
-      auto it =
-          plugin->char_rect_cache_.find(static_cast<int>(cp->dwCharPos));
-
-      ImeLog("IMR_QUERYCHARPOSITION dwCharPos=%u cacheSize=%d",
+      ImeLog("IMR_QUERYCHARPOSITION dwCharPos=%u cacheSize=%d composing=%d",
              (unsigned)cp->dwCharPos,
-             (int)plugin->char_rect_cache_.size());
+             (int)plugin->char_rect_cache_.size(),
+             (int)plugin->is_composing_);
 
+      // 组字期间：返回锚点坐标，行高从缓存取。
+      // 这样候选框固定在 composing 起始处，不随输入增多而漂移。
+      if (plugin->is_composing_ &&
+          (plugin->composing_anchor_.x != 0 || plugin->composing_anchor_.y != 0)) {
+        UINT lineHeight = 20;
+        if (!plugin->char_rect_cache_.empty()) {
+          const RECT& r = plugin->char_rect_cache_.begin()->second;
+          lineHeight = static_cast<UINT>(r.bottom - r.top);
+        }
+        cp->pt = plugin->composing_anchor_;
+        cp->cLineHeight = lineHeight;
+        cp->rcDocument = doc;
+        ImeLog("  -> ANCHOR pt=(%ld,%ld) h=%u",
+               plugin->composing_anchor_.x, plugin->composing_anchor_.y, lineHeight);
+        return TRUE;
+      }
+
+      // 非组字期间（或锚点尚未建立）：从缓存查精确位置
+      auto it = plugin->char_rect_cache_.find(static_cast<int>(cp->dwCharPos));
       if (it != plugin->char_rect_cache_.end()) {
         const RECT& r = it->second;
         cp->pt = {r.left, r.top};
         cp->cLineHeight = static_cast<UINT>(r.bottom - r.top);
         cp->rcDocument = doc;
-        ImeLog("  -> CACHE HIT  pt=(%ld,%ld) h=%u", r.left, r.top, cp->cLineHeight);
+        ImeLog("  -> CACHE HIT pt=(%ld,%ld) h=%u", r.left, r.top, cp->cLineHeight);
         return TRUE;
       }
 
@@ -113,9 +156,7 @@ LRESULT CALLBACK FlutterWindowsImeHelperPlugin::SubclassProc(
         cp->pt = {latestR.left, latestR.top};
         cp->cLineHeight = static_cast<UINT>(latestR.bottom - latestR.top);
         cp->rcDocument = doc;
-        ImeLog("  -> CACHE LATEST key=%d  pt=(%ld,%ld)",
-               plugin->char_rect_cache_.rbegin()->first,
-               latestR.left, latestR.top);
+        ImeLog("  -> CACHE LATEST pt=(%ld,%ld)", latestR.left, latestR.top);
         return TRUE;
       }
 

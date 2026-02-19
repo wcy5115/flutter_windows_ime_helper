@@ -39,6 +39,12 @@ class FlutterWindowsImeHelperPlugin : public flutter::Plugin {
   // value: screen-absolute bounding rect of that character (physical pixels)
   std::map<int, RECT> char_rect_cache_;
 
+  // 组字锚点：WM_IME_STARTCOMPOSITION 时从缓存快照的光标坐标。
+  // 用于 IMR_QUERYCHARPOSITION 返回固定锚点，防止候选框随 composing
+  // 区增长而右移（微软输入法）。
+  bool is_composing_ = false;
+  POINT composing_anchor_ = {};
+
   // Win32 window subclass proc - intercepts WM_IME_REQUEST
   static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT msg, WPARAM wp,
                                        LPARAM lp, UINT_PTR uIdSubclass,
