@@ -1,4 +1,5 @@
 #include "flutter_windows_ime_helper_plugin.h"
+#include "include/flutter_windows_ime_helper/flutter_windows_ime_helper_plugin.h"
 
 #include <commctrl.h>
 #include <imm.h>
@@ -10,8 +11,20 @@
 
 #include <stdexcept>
 #include <string>
+#include <fstream>
+#include <sstream>
 
-// 链接所需系统库
+// Diagnostic log – written to C:\ime_debug.txt
+static void ImeLog(const char* fmt, ...) {
+  char buf[512];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, args);
+  va_end(args);
+  std::ofstream f("C:\\Users\\wcy51\\Desktop\\ime_debug.txt", std::ios::app);
+  f << buf << "\n";
+}
+
 #pragma comment(lib, "Comctl32.lib")
 #pragma comment(lib, "Imm32.lib")
 
@@ -20,8 +33,7 @@ namespace flutter_windows_ime_helper {
 // static
 void FlutterWindowsImeHelperPlugin::RegisterWithRegistrar(
     flutter::PluginRegistrarWindows* registrar) {
-  // 获取 Flutter 视图的 HWND
-  // 这是接收键盘和 IME 消息的子窗口
+  // GetNativeWindow() returns the Flutter child HWND that receives IME messages
   HWND hwnd = registrar->GetView()->GetNativeWindow();
 
   auto plugin = std::make_unique<FlutterWindowsImeHelperPlugin>(hwnd);
@@ -38,13 +50,16 @@ void FlutterWindowsImeHelperPlugin::RegisterWithRegistrar(
         plugin_ptr->HandleMethodCall(call, std::move(result));
       });
 
+  // Move channel ownership into the plugin so it stays alive.
+  plugin_ptr->channel_ = std::move(channel);
+
   registrar->AddPlugin(std::move(plugin));
 }
 
 FlutterWindowsImeHelperPlugin::FlutterWindowsImeHelperPlugin(HWND hwnd)
     : hwnd_(hwnd) {
-  // 将 SubclassProc 插入到 Flutter 窗口的消息处理链中
-  // dwRefData 传入 this 指针，SubclassProc 用它访问 char_rect_cache_
+  // Insert SubclassProc into the Flutter window's message chain.
+  // dwRefData carries `this` so SubclassProc can access char_rect_cache_.
   ::SetWindowSubclass(hwnd_, &FlutterWindowsImeHelperPlugin::SubclassProc,
                       kSubclassId,
                       reinterpret_cast<DWORD_PTR>(this));
@@ -68,37 +83,57 @@ LRESULT CALLBACK FlutterWindowsImeHelperPlugin::SubclassProc(
   if (msg == WM_IME_REQUEST && wp == IMR_QUERYCHARPOSITION) {
     auto* cp = reinterpret_cast<IMECHARPOSITION*>(lp);
 
-    // 检查结构体大小，防止旧版 IME 传入不完整的结构
+    // Guard against older IMEs passing an undersized struct
     if (cp && cp->dwSize >= sizeof(IMECHARPOSITION)) {
+      // Document area: Flutter window client rect in screen coordinates.
+      // Computed once and used by both the cache-hit and fallback paths.
+      RECT doc;
+      ::GetClientRect(hwnd, &doc);
+      ::MapWindowPoints(hwnd, nullptr,
+                        reinterpret_cast<LPPOINT>(&doc), 2);
+
       auto it =
           plugin->char_rect_cache_.find(static_cast<int>(cp->dwCharPos));
 
+      ImeLog("IMR_QUERYCHARPOSITION dwCharPos=%u cacheSize=%d",
+             (unsigned)cp->dwCharPos,
+             (int)plugin->char_rect_cache_.size());
+
       if (it != plugin->char_rect_cache_.end()) {
         const RECT& r = it->second;
-
-        // 字符左上角的屏幕绝对坐标
         cp->pt = {r.left, r.top};
-
-        // 行高
         cp->cLineHeight = static_cast<UINT>(r.bottom - r.top);
-
-        // 文档区域：Flutter 窗口整个客户区的屏幕坐标
-        // 搜狗用此判断候选框是否超出文档边界
-        RECT doc;
-        ::GetClientRect(hwnd, &doc);
-        ::MapWindowPoints(hwnd, nullptr,
-                          reinterpret_cast<LPPOINT>(&doc), 2);
         cp->rcDocument = doc;
-
-        // 返回 TRUE 告知 Windows 此消息已被处理
+        ImeLog("  -> CACHE HIT  pt=(%ld,%ld) h=%u", r.left, r.top, cp->cLineHeight);
         return TRUE;
       }
-      // 缓存中没有对应字符（通常是第一帧还未建立缓存）
-      // 返回 FALSE（通过 DefSubclassProc），让 Flutter 原有逻辑兜底
+
+      if (!plugin->char_rect_cache_.empty()) {
+        const RECT& latestR = plugin->char_rect_cache_.rbegin()->second;
+        cp->pt = {latestR.left, latestR.top};
+        cp->cLineHeight = static_cast<UINT>(latestR.bottom - latestR.top);
+        cp->rcDocument = doc;
+        ImeLog("  -> CACHE LATEST key=%d  pt=(%ld,%ld)",
+               plugin->char_rect_cache_.rbegin()->first,
+               latestR.left, latestR.top);
+        return TRUE;
+      }
+
+      POINT caret = {};
+      if (::GetCaretPos(&caret)) {
+        ::ClientToScreen(hwnd, &caret);
+        cp->pt = caret;
+        cp->cLineHeight = 20;
+        cp->rcDocument = doc;
+        ImeLog("  -> CARET FALLBACK pt=(%ld,%ld)", caret.x, caret.y);
+        return TRUE;
+      }
+      ImeLog("  -> NO FALLBACK, pass through");
+      // fall through
     }
   }
 
-  // 非 IMR_QUERYCHARPOSITION 消息，或缓存未命中：交给消息链下一个处理者
+  // All other messages: pass to the next handler in the subclass chain
   return ::DefSubclassProc(hwnd, msg, wp, lp);
 }
 
@@ -126,10 +161,10 @@ void FlutterWindowsImeHelperPlugin::HandleMethodCall(
 
 void FlutterWindowsImeHelperPlugin::UpdateCharPositions(
     const flutter::EncodableMap& positions) {
+  ImeLog("UpdateCharPositions called, entries=%d", (int)positions.size());
   char_rect_cache_.clear();
 
-  // 当前窗口的 DPI 缩放比
-  // 100% 缩放 = 96 DPI，150% = 144 DPI
+  // DPI scale: 100% = 96 DPI, 150% = 144 DPI
   const UINT dpi = ::GetDpiForWindow(hwnd_);
   const float scale = static_cast<float>(dpi) / 96.0f;
 
@@ -145,7 +180,6 @@ void FlutterWindowsImeHelperPlugin::UpdateCharPositions(
       continue;
     }
 
-    // 从 map 中读取一个 double 字段，缺失时返回 0
     auto get_double = [&](const std::string& k) -> double {
       auto it = rect_map->find(flutter::EncodableValue(k));
       if (it == rect_map->end()) return 0.0;
@@ -158,31 +192,38 @@ void FlutterWindowsImeHelperPlugin::UpdateCharPositions(
     const double w = get_double("w");
     const double h = get_double("h");
 
-    // 步骤一：Flutter 逻辑像素 → 窗口物理像素（乘以 DPI 缩放）
-    POINT top_left = {
-        static_cast<LONG>(x * scale),
-        static_cast<LONG>(y * scale),
-    };
-    POINT bottom_right = {
-        static_cast<LONG>((x + w) * scale),
-        static_cast<LONG>((y + h) * scale),
-    };
+    // Step 1: Flutter logical pixels -> window physical pixels
+    POINT top_left     = {static_cast<LONG>(x * scale),
+                          static_cast<LONG>(y * scale)};
+    POINT bottom_right = {static_cast<LONG>((x + w) * scale),
+                          static_cast<LONG>((y + h) * scale)};
 
-    // 步骤二：窗口客户区坐标 → 屏幕绝对坐标
+    // Step 2: window client coordinates -> screen absolute coordinates
     ::ClientToScreen(hwnd_, &top_left);
     ::ClientToScreen(hwnd_, &bottom_right);
 
     char_rect_cache_[idx] = {
-        top_left.x,     // left
-        top_left.y,     // top
-        bottom_right.x, // right
-        bottom_right.y, // bottom
+        top_left.x,      // left
+        top_left.y,      // top
+        bottom_right.x,  // right
+        bottom_right.y,  // bottom
     };
   }
 }
 
 void FlutterWindowsImeHelperPlugin::ClearCharPositions() {
+  ImeLog("ClearCharPositions called");
   char_rect_cache_.clear();
 }
 
 }  // namespace flutter_windows_ime_helper
+
+extern "C" __declspec(dllexport) void FlutterWindowsImeHelperPluginRegisterWithRegistrar(
+    FlutterDesktopPluginRegistrarRef registrar) {
+  // PluginRegistrarWindows wraps the C registrar ref.
+  // It is intentionally leaked: it lives for the application lifetime,
+  // holding the plugin instance via AddPlugin().
+  auto* registrar_wrapper = new flutter::PluginRegistrarWindows(registrar);
+  flutter_windows_ime_helper::FlutterWindowsImeHelperPlugin::
+      RegisterWithRegistrar(registrar_wrapper);
+}

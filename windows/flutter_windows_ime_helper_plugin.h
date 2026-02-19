@@ -25,16 +25,21 @@ class FlutterWindowsImeHelperPlugin : public flutter::Plugin {
       const FlutterWindowsImeHelperPlugin&) = delete;
 
  private:
-  // SetWindowSubclass 的唯一 ID，用 "imeh" 的 ASCII 值拼成
+  // Unique subclass ID, spelled "imeh" in ASCII
   static constexpr UINT_PTR kSubclassId = 0x696d6568u;
 
   HWND hwnd_;
 
-  // key: composing 区域内字符偏移（0-based，对应 IMECHARPOSITION.dwCharPos）
-  // value: 该字符的屏幕绝对坐标矩形（物理像素）
+  // Keeps the MethodChannel alive for the plugin's lifetime.
+  // Must outlive all SetMethodCallHandler callbacks.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
+
+  // key:   character offset within composing range (0-based), maps to
+  //        IMECHARPOSITION.dwCharPos
+  // value: screen-absolute bounding rect of that character (physical pixels)
   std::map<int, RECT> char_rect_cache_;
 
-  // Win32 窗口子类化回调，拦截 WM_IME_REQUEST
+  // Win32 window subclass proc - intercepts WM_IME_REQUEST
   static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT msg, WPARAM wp,
                                        LPARAM lp, UINT_PTR uIdSubclass,
                                        DWORD_PTR dwRefData);
@@ -43,10 +48,10 @@ class FlutterWindowsImeHelperPlugin : public flutter::Plugin {
       const flutter::MethodCall<flutter::EncodableValue>& method_call,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 
-  // 接收 Dart 推送的字符坐标，换算后存入 char_rect_cache_
+  // Receives character rects pushed from Dart, converts and caches them
   void UpdateCharPositions(const flutter::EncodableMap& positions);
 
-  // composing 结束时清空缓存
+  // Clears cache when composing ends
   void ClearCharPositions();
 };
 
