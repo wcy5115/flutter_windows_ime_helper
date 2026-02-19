@@ -11,19 +11,6 @@
 
 #include <stdexcept>
 #include <string>
-#include <fstream>
-#include <sstream>
-
-// Diagnostic log – written to C:\ime_debug.txt
-static void ImeLog(const char* fmt, ...) {
-  char buf[512];
-  va_list args;
-  va_start(args, fmt);
-  vsnprintf(buf, sizeof(buf), fmt, args);
-  va_end(args);
-  std::ofstream f("C:\\Users\\wcy51\\Desktop\\ime_debug.txt", std::ios::app);
-  f << buf << "\n";
-}
 
 #pragma comment(lib, "Comctl32.lib")
 #pragma comment(lib, "Imm32.lib")
@@ -87,7 +74,6 @@ LRESULT CALLBACK FlutterWindowsImeHelperPlugin::SubclassProc(
     if (!plugin->char_rect_cache_.empty()) {
       const RECT& r = plugin->char_rect_cache_.begin()->second;
       plugin->composing_anchor_ = {r.left, r.top};
-      ImeLog("WM_IME_STARTCOMPOSITION anchor=(%ld,%ld)", r.left, r.top);
     } else {
       // 缓存还没有数据（极少数情况），用系统光标兜底
       POINT caret = {};
@@ -95,8 +81,6 @@ LRESULT CALLBACK FlutterWindowsImeHelperPlugin::SubclassProc(
         ::ClientToScreen(hwnd, &caret);
         plugin->composing_anchor_ = caret;
       }
-      ImeLog("WM_IME_STARTCOMPOSITION anchor fallback=(%ld,%ld)",
-             plugin->composing_anchor_.x, plugin->composing_anchor_.y);
     }
   }
 
@@ -104,7 +88,6 @@ LRESULT CALLBACK FlutterWindowsImeHelperPlugin::SubclassProc(
   if (msg == WM_IME_ENDCOMPOSITION) {
     plugin->is_composing_ = false;
     plugin->composing_anchor_ = {};
-    ImeLog("WM_IME_ENDCOMPOSITION anchor cleared");
   }
 
   if (msg == WM_IME_REQUEST && wp == IMR_QUERYCHARPOSITION) {
@@ -118,11 +101,6 @@ LRESULT CALLBACK FlutterWindowsImeHelperPlugin::SubclassProc(
       ::MapWindowPoints(hwnd, nullptr,
                         reinterpret_cast<LPPOINT>(&doc), 2);
 
-      ImeLog("IMR_QUERYCHARPOSITION dwCharPos=%u cacheSize=%d composing=%d",
-             (unsigned)cp->dwCharPos,
-             (int)plugin->char_rect_cache_.size(),
-             (int)plugin->is_composing_);
-
       // 组字期间：返回锚点坐标，行高从缓存取。
       // 这样候选框固定在 composing 起始处，不随输入增多而漂移。
       if (plugin->is_composing_ &&
@@ -135,8 +113,6 @@ LRESULT CALLBACK FlutterWindowsImeHelperPlugin::SubclassProc(
         cp->pt = plugin->composing_anchor_;
         cp->cLineHeight = lineHeight;
         cp->rcDocument = doc;
-        ImeLog("  -> ANCHOR pt=(%ld,%ld) h=%u",
-               plugin->composing_anchor_.x, plugin->composing_anchor_.y, lineHeight);
         return TRUE;
       }
 
@@ -147,7 +123,6 @@ LRESULT CALLBACK FlutterWindowsImeHelperPlugin::SubclassProc(
         cp->pt = {r.left, r.top};
         cp->cLineHeight = static_cast<UINT>(r.bottom - r.top);
         cp->rcDocument = doc;
-        ImeLog("  -> CACHE HIT pt=(%ld,%ld) h=%u", r.left, r.top, cp->cLineHeight);
         return TRUE;
       }
 
@@ -156,7 +131,6 @@ LRESULT CALLBACK FlutterWindowsImeHelperPlugin::SubclassProc(
         cp->pt = {latestR.left, latestR.top};
         cp->cLineHeight = static_cast<UINT>(latestR.bottom - latestR.top);
         cp->rcDocument = doc;
-        ImeLog("  -> CACHE LATEST pt=(%ld,%ld)", latestR.left, latestR.top);
         return TRUE;
       }
 
@@ -166,10 +140,8 @@ LRESULT CALLBACK FlutterWindowsImeHelperPlugin::SubclassProc(
         cp->pt = caret;
         cp->cLineHeight = 20;
         cp->rcDocument = doc;
-        ImeLog("  -> CARET FALLBACK pt=(%ld,%ld)", caret.x, caret.y);
         return TRUE;
       }
-      ImeLog("  -> NO FALLBACK, pass through");
       // fall through
     }
   }
@@ -202,7 +174,6 @@ void FlutterWindowsImeHelperPlugin::HandleMethodCall(
 
 void FlutterWindowsImeHelperPlugin::UpdateCharPositions(
     const flutter::EncodableMap& positions) {
-  ImeLog("UpdateCharPositions called, entries=%d", (int)positions.size());
   char_rect_cache_.clear();
 
   // DPI scale: 100% = 96 DPI, 150% = 144 DPI
@@ -253,7 +224,6 @@ void FlutterWindowsImeHelperPlugin::UpdateCharPositions(
 }
 
 void FlutterWindowsImeHelperPlugin::ClearCharPositions() {
-  ImeLog("ClearCharPositions called");
   char_rect_cache_.clear();
 }
 

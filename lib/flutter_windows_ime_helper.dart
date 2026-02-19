@@ -1,16 +1,7 @@
-import 'dart:io';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
-
-void _dartLog(String msg) {
-  try {
-    File(r'C:\Users\wcy51\Desktop\dart_ime_debug.txt')
-        .writeAsStringSync('$msg\n', mode: FileMode.append);
-  } catch (_) {}
-}
 
 /// 修复 Flutter Windows 上第三方输入法（搜狗等）候选框位置错误的问题。
 ///
@@ -71,9 +62,6 @@ class FlutterWindowsImeHelper {
     final Matrix4 transform = renderEditable.getTransformTo(null);
     final Offset topLeft = MatrixUtils.transformPoint(transform, caretRect.topLeft);
 
-    _dartLog('[IMEHelper] updateCursorPosition offset=$cursorOffset '
-        'caretRect=$caretRect → screen=(${topLeft.dx.toStringAsFixed(1)}, ${topLeft.dy.toStringAsFixed(1)})');
-
     // dwCharPos=0：光标位置本身
     // C++ 的 CACHE LATEST 逻辑保证任意 dwCharPos 查询都能命中这条记录
     _channel.invokeMethod<void>('updateCharPositions', {
@@ -91,7 +79,6 @@ class FlutterWindowsImeHelper {
   /// 通常在 `EditableText` 失去焦点或 `TextInputConnection` 关闭时调用。
   static void clearPositions() {
     if (defaultTargetPlatform != TargetPlatform.windows) return;
-    _dartLog('[IMEHelper] clearPositions');
     _channel.invokeMethod<void>('clearCharPositions');
   }
 }
