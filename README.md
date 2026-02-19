@@ -23,6 +23,8 @@ dependencies:
 
 ### 2. 在自定义 EditableText 中接入
 
+本插件需要配合**自定义的 `EditableText`**（从 Flutter SDK 复制并修改的版本）使用，无法直接用于官方的 `TextField` / `EditableText`。
+
 在 `_updateComposingRectIfNeeded` 方法末尾添加调用：
 
 ```dart
@@ -31,15 +33,52 @@ import 'package:flutter_windows_ime_helper/flutter_windows_ime_helper.dart';
 void _updateComposingRectIfNeeded() {
   // ... Flutter 原有代码不动 ...
 
-  // 新增：推送字符坐标给插件，供搜狗等输入法查询
-  FlutterWindowsImeHelper.updateComposingPositions(
-    renderEditable,
-    _value.composing,
-  );
+  // 新增：每帧推送光标坐标给插件，供 IME 定位候选框
+  if (_value.selection.isValid) {
+    FlutterWindowsImeHelper.updateCursorPosition(
+      renderEditable,
+      _value.selection.baseOffset.clamp(0, _value.text.length),
+    );
+  }
 }
 ```
 
-仅在 Windows 平台执行，其他平台无操作。
+在 `_closeInputConnectionIfNeeded` 方法里添加清理：
+
+```dart
+void _closeInputConnectionIfNeeded() {
+  if (_hasInputConnection) {
+    _textInputConnection!.close();
+    // ... 其他清理 ...
+    FlutterWindowsImeHelper.clearPositions(); // 新增
+  }
+}
+```
+
+仅在 Windows 平台执行，其他平台均为无操作。
+
+## API
+
+### `FlutterWindowsImeHelper.updateCursorPosition`
+
+```dart
+static void updateCursorPosition(RenderEditable renderEditable, int cursorOffset)
+```
+
+每帧调用，将当前光标的屏幕坐标推送给 C++ 插件缓存。
+
+- `renderEditable`：当前文字渲染组件
+- `cursorOffset`：光标字符偏移量（通常传 `_value.selection.baseOffset`）
+
+> **为什么不用 `TextEditingValue.composing`：** Flutter Windows 平台上该字段始终为 `TextRange(-1, -1)`，引擎不设置此值，因此直接使用光标位置。
+
+### `FlutterWindowsImeHelper.clearPositions`
+
+```dart
+static void clearPositions()
+```
+
+清空 C++ 插件的坐标缓存。在文字输入连接关闭（失去焦点）时调用。
 
 ## 原理
 

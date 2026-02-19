@@ -58,26 +58,27 @@ void FlutterWindow::OnImeRequest(UINT const message,
 
 **不修改 Flutter engine，从外部劫持 Win32 消息。**
 
-1. 使用 `SetWindowSubclass` API 拦截 Flutter 窗口的所有 Win32 消息
-2. Dart 层在每次 composing 状态变化后，主动计算每个字符的坐标并通过 `MethodChannel` 推给插件
-3. 插件在 C++ 侧维护一份字符坐标缓存
-4. 当搜狗发来 `IMR_QUERYCHARPOSITION` 时，从缓存中同步读取并返回
+1. 使用 `SetWindowSubclass` API 拦截 Flutter 窗口的 Win32 消息
+2. Dart 层每帧将当前光标坐标通过 `MethodChannel` 推给 C++ 插件
+3. 插件在 C++ 侧维护坐标缓存，并在组字开始时快照锚点
+4. 当 IME 发来 `IMR_QUERYCHARPOSITION` 时，从缓存同步读取并返回
 
 ```
-Dart 层（my_editable_text / EditableText）
-  composing 变化 → 逐字计算屏幕坐标 → MethodChannel 推送
+Dart 层（每帧回调）
+  光标位置 → getLocalRectForCaret → MethodChannel 推送
                                              │
                                              ▼
                                     C++ 插件（char_rect_cache_）
                                              │
-                             搜狗发 WM_IME_REQUEST
-                                             │
-                                    SubclassProc 拦截
-                                    查缓存 → 同步填写
-                                    IMECHARPOSITION → TRUE
-                                             │
-                                             ▼
-                                    搜狗候选框位置正确 ✓
+                       ┌─────────────────────┤
+                       │                     │
+              WM_IME_STARTCOMPOSITION   WM_IME_REQUEST (IMR_QUERYCHARPOSITION)
+              快照缓存坐标为锚点         组字中 → 返回锚点
+              （composing 起始处）       非组字 → 返回缓存/fallback
+                       │                     │
+                       └──────────┬──────────┘
+                                  ▼
+                         IME 候选框位置正确 ✓
 ```
 
 ### 为什么这个方案可行
@@ -85,39 +86,43 @@ Dart 层（my_editable_text / EditableText）
 | 约束 | 解法 |
 |------|------|
 | `IMR_QUERYCHARPOSITION` 需要同步返回 | 查本地内存缓存，无任何 IO |
-| 字符坐标在 Dart 层 | Dart **主动推送**，C++ 被动缓存 |
+| 字符坐标在 Dart 层 | Dart **每帧主动推送**，C++ 被动缓存 |
 | 不能修改 Flutter engine | `SetWindowSubclass` 从外部无侵入注入 |
-| 需要精确到每个字符 | Dart 用 `RenderEditable.getRectForComposingRange` 逐字计算 |
+| 微软输入法候选框锚点需固定 | `WM_IME_STARTCOMPOSITION` 时快照光标坐标 |
+
+### 为什么不用 `TextEditingValue.composing`
+
+Flutter Windows 平台上，`TextEditingValue.composing` 始终为 `TextRange(-1, -1)`。Flutter 的 Windows 文字输入插件不向 Dart 层传递组字范围，只更新文本内容和光标位置。因此无法依赖 `composing` 字段，改为每帧直接推送光标位置。
 
 ---
 
 ## 三、数据流详解
 
-### 3.1 Dart 层：计算并推送字符坐标
+### 3.1 Dart 层：计算并推送光标坐标
 
-**触发时机**：每次 composing 状态发生变化（用户输入/删除 composing 区域内的字符）。
+**触发时机**：每帧（`_schedulePeriodicPostFrameCallbacks`），有文字输入连接时执行。
 
 **计算过程**：
 
 ```
-RenderEditable.getRectForComposingRange(TextRange(start: i, end: i+1))
-  → 返回字符 i 在 RenderEditable 局部坐标系的 Rect
+RenderEditable.getLocalRectForCaret(TextPosition(offset: cursorOffset))
+  → 返回光标所在位置的 Rect（RenderEditable 局部坐标系，逻辑像素）
 
 RenderEditable.getTransformTo(null)
   → 返回从 RenderEditable 局部坐标到 Flutter 根坐标的 Matrix4
 
 MatrixUtils.transformPoint(transform, rect.topLeft)
-  → 得到字符在 Flutter 根坐标系的坐标
+  → 得到光标在 Flutter 根坐标系的坐标
   → 单位：逻辑像素，原点：Flutter 窗口左上角
 ```
 
-通过 `MethodChannel('ime_helper')` 发送：
+通过 `MethodChannel('flutter_windows_ime_helper')` 发送：
 
 ```dart
 {
-  "0": {"x": 100.0, "y": 200.0, "w": 14.5, "h": 20.0},
-  "1": {"x": 115.0, "y": 200.0, "w": 14.5, "h": 20.0},
-  // composing 区域内每个字符的偏移（0-based）→ Flutter 根坐标系逻辑像素
+  "0": {"x": 100.0, "y": 200.0, "w": 2.0, "h": 20.0},
+  // 只有 key="0"，表示光标位置
+  // C++ 的 CACHE LATEST 逻辑保证任意 dwCharPos 查询都能命中
 }
 ```
 
@@ -139,20 +144,39 @@ Flutter 根坐标（逻辑像素，窗口相对）
 
 ### 3.3 SubclassProc：拦截并回答
 
+拦截三类消息：
+
 ```cpp
+// 组字开始：快照当前缓存坐标为锚点
+if (msg == WM_IME_STARTCOMPOSITION) {
+    is_composing_ = true;
+    // char_rect_cache_["0"] 是 Dart 上一帧推来的光标位置
+    // 此时 composing 尚未扩展，即为组字起始坐标
+    composing_anchor_ = {char_rect_cache_[0].left, char_rect_cache_[0].top};
+}
+
+// 组字结束：清除锚点
+if (msg == WM_IME_ENDCOMPOSITION) {
+    is_composing_ = false;
+    composing_anchor_ = {};
+}
+
+// IME 查询字符位置
 if (msg == WM_IME_REQUEST && wp == IMR_QUERYCHARPOSITION) {
-    auto* cp = reinterpret_cast<IMECHARPOSITION*>(lp);
+    if (is_composing_ && anchor有效) {
+        // 返回锚点：候选框固定在 composing 起始处，不随输入右移
+        cp->pt = composing_anchor_;
+        return TRUE;
+    }
+    // 非组字：从缓存返回光标位置
     auto it = char_rect_cache_.find(cp->dwCharPos);
     if (it != char_rect_cache_.end()) {
-        cp->pt          = {it->second.left, it->second.top};
-        cp->cLineHeight = it->second.bottom - it->second.top;
-        // rcDocument = Flutter 窗口客户区的屏幕坐标
-        GetClientRect(hwnd, &cp->rcDocument);
-        MapWindowPoints(hwnd, nullptr, (LPPOINT)&cp->rcDocument, 2);
-        return TRUE;  // 告诉搜狗：已回答
+        cp->pt = {it->second.left, it->second.top};
+        return TRUE;
     }
+    // CACHE LATEST：返回缓存中最后一条（任意 dwCharPos 都能命中光标位置）
+    // fallback：GetCaretPos
 }
-return DefSubclassProc(hwnd, msg, wp, lp);  // 其他消息放行
 ```
 
 ---
@@ -167,9 +191,9 @@ return DefSubclassProc(hwnd, msg, wp, lp);  // 其他消息放行
 
 `UpdateCharPositions`（MethodChannel 回调）和 `SubclassProc`（Win32 消息处理）都在 Platform 线程执行，天然串行，无需加锁。
 
-### 4.3 composing 结束时清空缓存
+### 4.3 缓存清理时机
 
-当用户确认输入（composing 结束），composing 区域变为 `TextRange.empty`。此时 Dart 侧不发送数据，C++ 侧应清空缓存，避免用旧数据回答后续查询。通过发送空 map 触发 `char_rect_cache_.clear()`。
+Dart 层在文字输入连接关闭时（失焦）调用 `clearPositions()`，通知 C++ 清空 `char_rect_cache_`。组字锚点在每次 `WM_IME_ENDCOMPOSITION` 时自动清除，不依赖 Dart 主动通知。
 
 ### 4.4 DPI 变化（多显示器）
 
@@ -230,14 +254,24 @@ ImeAwareTextField(
 ### 方式 B：手动集成（用于自定义 EditableText）
 
 ```dart
-// 在自定义的 EditableTextState 中混入
-class MyEditableTextState extends State<MyEditableText>
-    with ImeCharPositionMixin {   // ← 加这个
+// 在 _updateComposingRectIfNeeded 末尾添加
+void _updateComposingRectIfNeeded() {
+  // ... 原有逻辑 ...
 
-  @override
-  void didUpdateComposing() {
-    // 插件提供的 mixin 方法，自动计算并推送字符坐标
-    updateImeCharPositions(renderEditable, _value.composing);
+  if (_value.selection.isValid) {
+    FlutterWindowsImeHelper.updateCursorPosition(
+      renderEditable,
+      _value.selection.baseOffset.clamp(0, _value.text.length),
+    );
+  }
+}
+
+// 在 _closeInputConnectionIfNeeded 中添加清理
+void _closeInputConnectionIfNeeded() {
+  if (_hasInputConnection) {
+    _textInputConnection!.close();
+    // ...
+    FlutterWindowsImeHelper.clearPositions();
   }
 }
 ```
