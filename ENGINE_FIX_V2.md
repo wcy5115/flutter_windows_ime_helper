@@ -295,6 +295,17 @@ Rect cursor_rect_ = {};
 bool cursor_rect_valid_ = false;
 ```
 
+同时在 `flutter_window.h` 增加成员变量和方法声明：
+
+```cpp
+// 来自 setCaretRect 的光标矩形，已经过 DPI 缩放，坐标系：物理像素（窗口客户区）
+// 由 OnCaretRectForImeUpdated() 写入，WM_IME_REQUEST 时直接读取
+Rect ime_caret_rect_ = {};
+
+// WindowBindingHandler 接口实现：接收来自 TextInputPlugin 的光标矩形推送
+void OnCaretRectForImeUpdated(const Rect& rect) override;
+```
+
 #### Step 2：在 `text_input_plugin.cc` 增加方法名常量
 
 ```cpp
@@ -325,6 +336,13 @@ static constexpr char kSetCaretRect[] = "TextInput.setCaretRect";
         cursor_rect_ = {{x->value.GetDouble(), y->value.GetDouble()},
                         {width->value.GetDouble(), height->value.GetDouble()}};
         cursor_rect_valid_ = true;
+        // 与 setMarkedTextRect 的处理模式相同：变换后立即推送给 FlutterWindow 存储。
+        // FlutterWindow 持有已缩放的 ime_caret_rect_，WM_IME_REQUEST 时直接读取，
+        // 无需在消息处理时再跨层访问 TextInputPlugin。
+        FlutterWindowsView* view = engine_->view(view_id_);
+        if (view) {
+            view->OnCaretRectForImeUpdated(GetCaretCursorRect());
+        }
     }
     result->Success();
 ```
@@ -367,28 +385,65 @@ Rect TextInputPlugin::GetCaretCursorRect() const {
 Rect GetCaretCursorRect() const;
 ```
 
+#### Step 3c：实现 Push 机制（与 `setMarkedTextRect` 模式完全一致）
+
+**背景**：`FlutterWindow`（处理 `WM_IME_REQUEST` 的地方）无法直接访问 `TextInputPlugin`。引擎里所有类似需求都遵循同一模式：`TextInputPlugin` 处理完后主动推送给 `FlutterWindowsView`，再由 `FlutterWindowsView` 转发给 `FlutterWindow`。Step 3a 末尾已调用 `view->OnCaretRectForImeUpdated(GetCaretCursorRect())`，以下是该调用链的完整实现。
+
+**`window_binding_handler_delegate.h`**（在现有 `OnCursorRectUpdated` 附近添加）：
+
+```cpp
+// 接收来自 TextInputPlugin 的 setCaretRect 推送（已经过 editabletext_transform_ 变换）。
+// rect 坐标系：Flutter 窗口根坐标（逻辑像素）。
+// 与 OnCursorRectUpdated 的模式相同，由 FlutterWindow 实现 DPI 缩放后存储。
+virtual void OnCaretRectForImeUpdated(const Rect& rect) {}
+```
+
+**`flutter_windows_view.h`**（声明 override）：
+
+```cpp
+void OnCaretRectForImeUpdated(const Rect& rect) override;
+```
+
+**`flutter_windows_view.cc`**（实现转发，与 `OnCursorRectUpdated` 完全对称）：
+
+```cpp
+void FlutterWindowsView::OnCaretRectForImeUpdated(const Rect& rect) {
+    binding_handler_->OnCaretRectForImeUpdated(rect);
+}
+```
+
+**`flutter_window.cc`**（实现 DPI 缩放并存储，与 `OnCursorRectUpdated` 逻辑完全相同）：
+
+```cpp
+void FlutterWindow::OnCaretRectForImeUpdated(const Rect& rect) {
+    // 逻辑像素 → 物理像素（窗口客户区坐标），与 OnCursorRectUpdated() 处理方式一致
+    auto scale = GetDpiScale();
+    Point origin(rect.left() * scale, rect.top() * scale);
+    Size size(rect.width() * scale, rect.height() * scale);
+    ime_caret_rect_ = Rect(origin, size);
+}
+```
+
+经过这一步，`ime_caret_rect_` 已存储**物理像素（窗口客户区坐标）**的光标矩形，等待 `WM_IME_REQUEST` 读取。
+
 #### Step 4：在 `flutter_window.cc` 的 `WM_IME_REQUEST` 处实现 IMR_QUERYCHARPOSITION
 
-`GetCaretCursorRect()` 返回的已经是**窗口根逻辑像素坐标**（与 Dart 插件发送的 `{x, y}` 完全等价），之后只需做 DPI 缩放和 `ClientToScreen`，与插件的 C++ 侧处理路径完全一致。
+`ime_caret_rect_` 已经是物理像素（窗口客户区坐标），只需 `ClientToScreen` 即可回答搜狗。
+`FlutterWindow` 内部完全自给自足，不跨任何层访问 `TextInputPlugin`。
 
 ```cpp
 case WM_IME_REQUEST:
     if (wparam == IMR_QUERYCHARPOSITION) {
         auto* cp = reinterpret_cast<IMECHARPOSITION*>(lparam);
         if (cp && cp->dwSize >= sizeof(IMECHARPOSITION)) {
-            // GetCaretCursorRect() 已内部应用 editabletext_transform_，
-            // 返回窗口根坐标（逻辑像素）——与插件 Dart 侧变换后的值等价。
-            // 需通过 view → text_input_plugin_->GetCaretCursorRect() 访问（见下方路径说明）
-            Rect r = /* text_input_plugin_->GetCaretCursorRect() */;
-            if (cursor_rect_valid_ && (r.width() > 0 || r.height() > 0)) {
-                auto scale = GetDpiScale();
-                // 逻辑像素 → 物理像素（窗口客户区坐标）
-                // 与插件 C++ 侧 "x * scale, y * scale" 完全相同
+            // ime_caret_rect_ 是 FlutterWindow 自己的成员（Step 1 新增）。
+            // 由 OnCaretRectForImeUpdated() 在收到 setCaretRect 时写入，
+            // 已是物理像素（窗口客户区坐标）。未初始化时高度为 0，直接跳过。
+            if (ime_caret_rect_.height() > 0) {
                 POINT pt = {
-                    static_cast<LONG>(r.left()   * scale),
-                    static_cast<LONG>(r.top()    * scale)
+                    static_cast<LONG>(ime_caret_rect_.left()),
+                    static_cast<LONG>(ime_caret_rect_.top())
                 };
-                LONG h = static_cast<LONG>(r.height() * scale);
                 // 窗口客户区坐标 → 屏幕绝对坐标
                 // 与插件 C++ 侧 ClientToScreen(hwnd_, &top_left) 完全相同
                 ::ClientToScreen(window_handle_, &pt);
@@ -397,7 +452,7 @@ case WM_IME_REQUEST:
                 ::MapWindowPoints(window_handle_, nullptr,
                                   reinterpret_cast<LPPOINT>(&doc), 2);
                 cp->pt          = pt;
-                cp->cLineHeight = static_cast<UINT>(h);
+                cp->cLineHeight = static_cast<UINT>(ime_caret_rect_.height());
                 cp->rcDocument  = doc;
                 return TRUE;
             }
@@ -407,15 +462,6 @@ case WM_IME_REQUEST:
     OnImeRequest(message, wparam, lparam);
     return 0;
 ```
-
-**数据访问路径说明：**
-
-`cursor_rect_` 存在 `TextInputPlugin` 里，`flutter_window.cc` 需通过以下链路访问：
-- `TextInputPlugin` 暴露 `GetCaretCursorRect() const`（Step 3b 已新增）
-- `FlutterWindowsView` 暴露 `GetCaretCursorRect()` 转发给 `text_input_plugin_`
-- `FlutterWindow` 通过现有的 view delegate 调用
-
-或者更简洁：`TextInputPlugin` 接收到 `setCaretRect` 时，在存储 `cursor_rect_` 之后立即调用 `GetCaretCursorRect()` 并通过 `view->OnCaretRectForImeUpdated(transformed)` 将**已变换**的矩形直接推给 `FlutterWindow` 存储，省去 `flutter_window.cc` 侧调用 `GetCaretCursorRect()` 的环节。
 
 #### Step 5（可选）：组字锚点，防止候选框右漂
 
@@ -428,13 +474,18 @@ case WM_IME_REQUEST:
 | 文件 | 改动内容 | 行数 |
 |------|---------|------|
 | `text_input_plugin.h` | 新增 `cursor_rect_`、`cursor_rect_valid_` 成员；声明 `GetCaretCursorRect()` | ~6 行 |
-| `text_input_plugin.cc` | 新增 `setCaretRect` 接收分支（Step 3a） | ~18 行 |
+| `text_input_plugin.cc` | 新增 `setCaretRect` 接收分支 + 末尾 Push 调用（Step 3a） | ~22 行 |
 | `text_input_plugin.cc` | 新增 `GetCaretCursorRect()` 方法（Step 3b，含 transform）| ~12 行 |
-| `flutter_window.cc` | `WM_IME_REQUEST` case 实现 `IMR_QUERYCHARPOSITION`（Step 4） | ~25 行 |
+| `window_binding_handler_delegate.h` | 新增 `OnCaretRectForImeUpdated` 虚方法（Step 3c） | ~2 行 |
+| `flutter_windows_view.h` | 声明 `OnCaretRectForImeUpdated` override（Step 3c） | ~1 行 |
+| `flutter_windows_view.cc` | 实现转发（Step 3c） | ~3 行 |
+| `flutter_window.h` | 新增 `ime_caret_rect_` 成员；声明 `OnCaretRectForImeUpdated` override（Step 1、3c） | ~4 行 |
+| `flutter_window.cc` | 实现 `OnCaretRectForImeUpdated()`（DPI 缩放 + 存储，Step 3c） | ~6 行 |
+| `flutter_window.cc` | `WM_IME_REQUEST` case 实现 `IMR_QUERYCHARPOSITION`（Step 4） | ~22 行 |
 | `flutter_window.h` | 可选：新增 `is_composing_`、`composing_anchor_` 成员 | ~4 行 |
 | `flutter_window.cc` | 可选：`OnImeStartComposition` / `OnImeEndComposition` 快照锚点 | ~10 行 |
 
-**总计约 75 行，不改任何函数签名，不改 Dart 层。**
+**总计约 92 行（含可选），不改任何函数签名，不改 Dart 层。**
 
 ---
 
