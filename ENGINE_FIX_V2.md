@@ -514,7 +514,7 @@ case WM_IME_REQUEST:
 
 ## 五、与 ENGINE_FIX.md 的对比
 
-| | ENGINE_FIX.md（错误） | ENGINE_FIX_V2.md（正确） |
+| | archive/ENGINE_FIX.md（错误） | ENGINE_FIX_V2.md（正确） |
 |---|---|---|
 | 数据来源 | HIMC（基于 `setComposingRect` → offset=0，永远错误） | `setCaretRect`（真实光标位置，每帧准确） |
 | 需要 Fix #1（去守卫） | 是（但治标不治本） | **否** |
@@ -572,5 +572,5 @@ case WM_IME_REQUEST:
 - [Flutter issue #74547](https://github.com/flutter/flutter/issues/74547) — IMR_QUERYCHARPOSITION 未实现
 - [MSDN: WM_IME_REQUEST](https://learn.microsoft.com/en-us/windows/win32/intl/wm-ime-request)
 - [MSDN: IMECHARPOSITION](https://learn.microsoft.com/en-us/windows/win32/api/imm/ns-imm-imecharposition)
-- `ENGINE_BUG.md` — 本项目中对 Flutter Windows IME bug 的原始分析
-- `ENGINE_FIX.md` — 本项目中已证伪的早期修复方案（保留供参考）
+- `archive/ENGINE_BUG.md` — Flutter Windows IME bug 的原始分析（已归档）
+- `archive/ENGINE_FIX.md` — 已证伪的早期修复方案（已归档）
