@@ -308,7 +308,7 @@ C++ 实现必须像 `GetCursorRect()`（`text_input_plugin.cc:413`）处理 `com
 
 ### 3.4 正确的修复步骤
 
-**只需修改 `text_input_plugin.cc`**，增加对 `setCaretRect` 的处理：
+涉及 9 个文件（见 §四），核心改动在 `text_input_plugin.cc`，增加对 `setCaretRect` 的处理：
 
 #### Step 1：在 `text_input_plugin.h` 增加成员变量
 
@@ -559,7 +559,7 @@ case WM_IME_REQUEST:
 | `shell/platform/windows/text_input_plugin.cc` | 349–370 | 接收 `setComposingRect`，调用 `GetCursorRect()` |
 | `shell/platform/windows/text_input_plugin.cc` | 371–403 | 接收 `setEditableSizeAndTransform`，存入 `editabletext_transform_` |
 | `shell/platform/windows/text_input_plugin.cc` | 413–422 | `GetCursorRect()`：对 `composing_rect_` 应用 `editabletext_transform_`（引擎修复的 `GetCaretCursorRect()` 须照此实现） |
-| `shell/platform/windows/flutter_window.cc` | 259–264 | `OnCursorRectUpdated()`：逻辑 → 物理像素（Step 4 用同样方式处理） |
+| `shell/platform/windows/flutter_window.cc` | 259–264 | `OnCursorRectUpdated()`：逻辑 → 物理像素（Step 3c 的 `OnCaretRectForImeUpdated()` 采用同样方式） |
 | `shell/platform/windows/flutter_window.cc` | 735–737 | `WM_IME_REQUEST` case，当前空调用后 break（Step 4 修改此处） |
 | `shell/platform/windows/flutter_window.cc` | 890–892 | `UpdateCursorRect()` → `UpdateCaretRect()` |
 | `shell/platform/windows/text_input_manager.cc` | 166–184 | `MoveImeWindow()`：写 HIMC（数据来源有误，不依赖此处） |
