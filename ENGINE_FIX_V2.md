@@ -486,9 +486,134 @@ case WM_IME_REQUEST:
     return 0;
 ```
 
-#### Step 5（可选）：组字锚点，防止候选框右漂
+#### Step 5：组字锚点，防止候选框右漂
 
-与本插件的 `is_composing_` + `composing_anchor_` 逻辑对应，在 `WM_IME_STARTCOMPOSITION` 时快照一次 `cursor_rect_`，组字期间固定返回该快照。这防止某些 IME 在组字过程中持续发 `IMR_QUERYCHARPOSITION` 导致候选框右漂。
+##### 5.1 为什么会右漂
+
+组字期间，Flutter 每帧仍然执行 `_updateCaretRectIfNeeded()`，向引擎发送最新的 `setCaretRect`：
+
+```
+用户按下 "w"  → OnComposeChange("w", 0) → Flutter 重绘 → setCaretRect 发 x=10（"w" 之后）
+用户按下 "o"  → OnComposeChange("wo", 0) → Flutter 重绘 → setCaretRect 发 x=18（"wo" 之后）
+用户按下 "s"  → ...                                      → setCaretRect 发 x=26（"wos" 之后）
+```
+
+每次 `setCaretRect` 到来，Step 3a 都会更新 `ime_caret_rect_`。搜狗等 IME 在组字期间持续发送 `IMR_QUERYCHARPOSITION`，若每次都读实时的 `ime_caret_rect_`，候选框就会随每个字母向右漂移。
+
+##### 5.2 本插件的解法（已验证可行）
+
+插件在 `SubclassProc`（`flutter_windows_ime_helper_plugin.cpp:72–84`）中实现了完全相同的锚点机制：
+
+```cpp
+// WM_IME_STARTCOMPOSITION：快照当前坐标
+if (msg == WM_IME_STARTCOMPOSITION) {
+    plugin->is_composing_ = true;
+    const RECT& r = plugin->char_rect_cache_.begin()->second;
+    plugin->composing_anchor_ = {r.left, r.top};  // ← 屏幕绝对坐标
+}
+
+// IMR_QUERYCHARPOSITION：组字期间固定返回锚点
+if (plugin->is_composing_ && /* anchor valid */) {
+    cp->pt = plugin->composing_anchor_;  // 直接用，已是屏幕绝对坐标
+    return TRUE;
+}
+
+// WM_IME_ENDCOMPOSITION：清除
+if (msg == WM_IME_ENDCOMPOSITION) {
+    plugin->is_composing_ = false;
+    plugin->composing_anchor_ = {};
+}
+```
+
+**关键：`char_rect_cache_` 里存的是屏幕绝对坐标**（`UpdateCharPositions` 在存入前已调用 `ClientToScreen`），所以快照和回答时都不需要再做坐标转换。
+
+##### 5.3 引擎修复的对应实现
+
+引擎修复与插件的逻辑完全相同，但有一处坐标系差异：
+
+**`ime_caret_rect_` 存的是窗口客户区物理像素坐标**（Step 3c 中 `OnCaretRectForImeUpdated()` 只做了 DPI 缩放，未做 `ClientToScreen`），因此：
+
+- 插件：**快照时已是屏幕坐标**，回答时直接用
+- 引擎：**快照时是客户区坐标**，回答时才调用 `ClientToScreen`
+
+两者结果等价——`ClientToScreen` 只是在不同时机调用。引擎的做法在极端情况下（组字期间窗口移动）甚至更准确，因为 `ClientToScreen` 使用的是回答时的窗口位置。
+
+**`flutter_window.h`**（在 `ime_caret_rect_` 附近添加）：
+
+```cpp
+// 组字锚点：WM_IME_STARTCOMPOSITION 时快照 ime_caret_rect_（窗口客户区物理像素）。
+// 组字期间 IMR_QUERYCHARPOSITION 固定返回此快照（回答时做 ClientToScreen），
+// 防止候选框随每次按键向右漂移。对应插件的 is_composing_ + composing_anchor_。
+bool ime_is_composing_ = false;
+Rect ime_composing_anchor_ = {};
+```
+
+**`flutter_window.cc`**（修改现有的 `OnImeStartComposition()`，`flutter_window.cc:829`）：
+
+```cpp
+void FlutterWindow::OnImeStartComposition(UINT const message,
+                                          WPARAM const wparam,
+                                          LPARAM const lparam) {
+  text_input_manager_->CreateImeWindow();
+  // 快照此刻的光标位置（窗口客户区物理像素），组字期间固定返回此值。
+  // 对应插件：plugin->composing_anchor_ = char_rect_cache_.begin()->second
+  // 差异：插件存屏幕坐标（已 ClientToScreen），此处存客户区坐标（回答时再转换）。
+  ime_is_composing_ = true;
+  ime_composing_anchor_ = ime_caret_rect_;
+  OnComposeBegin();
+}
+```
+
+**`flutter_window.cc`**（修改现有的 `OnImeEndComposition()`，`flutter_window.cc:871`）：
+
+```cpp
+void FlutterWindow::OnImeEndComposition(UINT const message,
+                                        WPARAM const wparam,
+                                        LPARAM const lparam) {
+  text_input_manager_->DestroyImeWindow();
+  ime_is_composing_ = false;
+  ime_composing_anchor_ = {};  // 对应插件：composing_anchor_ = {}
+  OnComposeEnd();
+}
+```
+
+**`flutter_window.cc`**（Step 4 的 `WM_IME_REQUEST` handler 改为读锚点，替换 Step 4 中的原版本）：
+
+```cpp
+case WM_IME_REQUEST:
+    if (wparam == IMR_QUERYCHARPOSITION) {
+        auto* cp = reinterpret_cast<IMECHARPOSITION*>(lparam);
+        if (cp && cp->dwSize >= sizeof(IMECHARPOSITION)) {
+            // 组字期间用锚点（防右漂），否则用实时光标位置。
+            // 对应插件：is_composing_ ? composing_anchor_ : char_rect_cache_[dwCharPos]
+            // 差异：插件的 composing_anchor_ 已是屏幕坐标（直接用）；
+            //       此处的 ime_composing_anchor_ 是客户区坐标（下面 ClientToScreen 统一转换）。
+            const Rect& ref = (ime_is_composing_ &&
+                               ime_composing_anchor_.height() > 0)
+                                  ? ime_composing_anchor_
+                                  : ime_caret_rect_;
+            if (ref.height() > 0) {
+                POINT pt = {
+                    static_cast<LONG>(ref.left()),
+                    static_cast<LONG>(ref.top())
+                };
+                // 窗口客户区坐标 → 屏幕绝对坐标（对应插件 UpdateCharPositions 中的 ClientToScreen）
+                ::ClientToScreen(window_handle_, &pt);
+                RECT doc = {};
+                ::GetClientRect(window_handle_, &doc);
+                ::MapWindowPoints(window_handle_, nullptr,
+                                  reinterpret_cast<LPPOINT>(&doc), 2);
+                cp->pt          = pt;
+                cp->cLineHeight = static_cast<UINT>(ref.height());
+                cp->rcDocument  = doc;
+                return TRUE;
+            }
+        }
+        return FALSE;
+    }
+    OnImeRequest(message, wparam, lparam);
+    return 0;
+```
 
 ---
 
