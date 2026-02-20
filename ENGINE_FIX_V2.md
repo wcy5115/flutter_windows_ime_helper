@@ -1,20 +1,43 @@
-# Flutter Engine 正确修复方案：处理 setCaretRect
+# Flutter Windows IME 候选框定位问题：根因分析与引擎修复方案
+
+> 旧版文档已归档：`archive/ENGINE_BUG.md`（问题分析初稿）、`archive/ENGINE_FIX.md`（已证伪的早期修复方案）
 
 ## 摘要
 
-本文档纠正 `ENGINE_FIX.md` 中的错误方向，给出经过源码验证的正确修复方案。
-
 **核心结论：**
 
-- `ENGINE_FIX.md` 的方案（读 HIMC 回答搜狗）**根本不可行**，因为 HIMC 里的数据在 Windows 平台上永远是文本第一个字符（offset=0）的位置，而非光标位置。
+- Flutter Windows 引擎对 `WM_IME_REQUEST + IMR_QUERYCHARPOSITION` 的处理函数体为空，导致搜狗等第三方 IME 无法获得光标坐标，候选框位置严重错误。
+- 早期方案（`archive/ENGINE_FIX.md`）试图从 HIMC 读坐标回答搜狗——**根本不可行**，因为 HIMC 里的数据在 Windows 平台上永远是文本第一个字符（offset=0）的位置，而非真实光标。
 - 正确修复只需一件事：**在 Windows `TextInputPlugin` 里处理 `setCaretRect` 消息，用它回答 `IMR_QUERYCHARPOSITION`**。
-- Dart 层每帧已经通过 `setCaretRect` 发送了正确的光标坐标，Windows 引擎从未实现接收端。
+- Dart 层每帧已经通过 `setCaretRect` 发送了正确的光标坐标（[Flutter issue #74547](https://github.com/flutter/flutter/issues/74547) 已开放多年），Windows 引擎从未实现接收端。
 
 ---
 
-## 一、问题背景
+## 一、问题现象与背景
 
-### 1.1 本插件的工作方式
+### 1.1 现象
+
+Flutter Windows 桌面应用使用搜狗输入法、微信输入法等第三方 IME 时，候选词窗口的位置严重错误：或停在屏幕左上角，或停在上一次输入的位置，完全无法跟随光标移动。微软拼音输入法基本正常。
+
+**受影响范围：**
+- Flutter Windows 所有版本，所有使用搜狗、百度、微信等第三方 IME 的用户
+- 不受影响：macOS / Linux / Android / iOS（不同的 IME 架构）
+- 不受影响：微软拼音（使用路线 A，不发送 `IMR_QUERYCHARPOSITION`，见 §1.2）
+
+### 1.2 IME 定位候选框的两条路
+
+Windows IME 有两套机制定位候选框：
+
+| 路线 | 机制 | 谁使用 |
+|------|------|--------|
+| 路线 A | `ImmSetCandidateWindow` / `SetCaretPos`（应用写入 HIMC，IME 被动读取） | 微软拼音 |
+| 路线 B | `WM_IME_REQUEST + IMR_QUERYCHARPOSITION`（IME 向应用发消息主动查询） | 搜狗、微信输入法 |
+
+路线 B 是 Windows 的精确查询协议：IME 发送 `WM_IME_REQUEST`（`wParam = IMR_QUERYCHARPOSITION`），应用将指定字符的屏幕坐标填入 `IMECHARPOSITION` 结构体后返回 `TRUE`。Flutter 的 `OnImeRequest()` 函数体为空（`flutter_window.cc:878`，含 TODO 注释），等于告诉搜狗"不知道光标在哪"。
+
+这解释了为什么**微软拼音正常而搜狗不行**：微软拼音走路线 A（读 HIMC），搜狗走路线 B（主动查询），而 Flutter 对路线 B 的回答是空实现。
+
+### 1.3 本插件的工作方式
 
 `flutter_windows_ime_helper` 通过以下路径修复搜狗候选框位置：
 
@@ -38,9 +61,9 @@ SubclassProc 拦截 WM_IME_REQUEST + IMR_QUERYCHARPOSITION:
 
 **插件工作，但有局限**：需要用户手动在自定义 `EditableText` 中插入调用，官方 `TextField` 无法受益。
 
-### 1.2 ENGINE_FIX.md 的方案（已证伪）
+### 1.4 早期修复方案（已证伪，见 archive/ENGINE_FIX.md）
 
-`ENGINE_FIX.md` 提出两步修复：
+早期方案提出两步修复：
 
 1. **修改一**：去掉 `MoveImeWindow` 中的 `!ime_active_` 守卫，让 HIMC 在两次组字之间也保持更新。
 2. **修改二**：在 `WM_IME_REQUEST` case 里读取 HIMC，填写 `IMECHARPOSITION`，返回 `TRUE`。
