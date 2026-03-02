@@ -83,7 +83,8 @@ SubclassProc 拦截 WM_IME_REQUEST + IMR_QUERYCHARPOSITION:
 ```
 Dart: _updateComposingRectIfNeeded()
   → _textInputConnection!.setComposingRect(composingRect)
-    → C++: TextInputPlugin::HandleMethodCall ("TextInput.setComposingRect")
+    → channel 方法名 "TextInput.setMarkedTextRect"（Dart API 叫 setComposingRect，channel 上叫 setMarkedTextRect）
+    → C++: TextInputPlugin::HandleMethodCall (kSetMarkedTextRect)
       → composing_rect_ = {x, y, width, height}
       → GetCursorRect()  ← 用 composing_rect_ 乘以 transform 矩阵
       → view->OnCursorRectUpdated(transformed_rect)
@@ -99,7 +100,7 @@ Dart: _updateComposingRectIfNeeded()
 
 | 文件 | 行号 | 内容 |
 |------|------|------|
-| `shell/platform/windows/text_input_plugin.cc` | 366–370 | 接收 `setComposingRect`，调用 `GetCursorRect()` |
+| `shell/platform/windows/text_input_plugin.cc` | 366–370 | 接收 `setMarkedTextRect`（Dart API 叫 `setComposingRect`），调用 `GetCursorRect()` |
 | `shell/platform/windows/text_input_plugin.cc` | 413–422 | `GetCursorRect()`：用 `composing_rect_` × transform |
 | `shell/platform/windows/flutter_window.cc` | 259–264 | `OnCursorRectUpdated()`：逻辑像素 → 物理像素 |
 | `shell/platform/windows/flutter_window.cc` | 890–892 | `UpdateCursorRect()` → `UpdateCaretRect()` |
@@ -323,6 +324,12 @@ bool cursor_rect_valid_ = false;
 ```cpp
 // 来自 setCaretRect 的光标矩形，已经过 DPI 缩放，坐标系：物理像素（窗口客户区）
 // 由 OnCaretRectForImeUpdated() 写入，WM_IME_REQUEST 时直接读取
+//
+// ⚠️ 注意：flutter_window.h 已有一个 RECT cursor_rect_（Win32 RECT 类型，第 330 行），
+// 由 UpdateCursorRect() 写入，供 text_input_manager_->UpdateCaretRect() / HIMC 使用。
+// 两者用途不同，不要混淆：
+//   - cursor_rect_（RECT）：给微软拼音等路线 A 的 IME（通过 HIMC）
+//   - ime_caret_rect_（Rect）：给搜狗等路线 B 的 IME（通过 IMR_QUERYCHARPOSITION）
 Rect ime_caret_rect_ = {};
 
 // WindowBindingHandler 接口实现：接收来自 TextInputPlugin 的光标矩形推送
@@ -337,7 +344,7 @@ static constexpr char kSetCaretRect[] = "TextInput.setCaretRect";
 
 #### Step 3a：在 `HandleMethodCall` 中增加接收分支
 
-在处理 `kSetComposingRect` 的 `else if` 之后添加：
+在处理 `kSetMarkedTextRect` 的 `else if` 之后添加：
 
 ```cpp
 } else if (method.compare(kSetCaretRect) == 0) {
@@ -412,7 +419,7 @@ Rect GetCaretCursorRect() const;
 
 **背景**：`FlutterWindow`（处理 `WM_IME_REQUEST` 的地方）无法直接访问 `TextInputPlugin`。引擎里所有类似需求都遵循同一模式：`TextInputPlugin` 处理完后主动推送给 `FlutterWindowsView`，再由 `FlutterWindowsView` 转发给 `FlutterWindow`。Step 3a 末尾已调用 `view->OnCaretRectForImeUpdated(GetCaretCursorRect())`，以下是该调用链的完整实现。
 
-**`window_binding_handler_delegate.h`**（在现有 `OnCursorRectUpdated` 附近添加）：
+**`window_binding_handler.h`**（在现有 `OnCursorRectUpdated` 附近添加）：
 
 ```cpp
 // 接收来自 TextInputPlugin 的 setCaretRect 推送（已经过 editabletext_transform_ 变换）。
@@ -624,7 +631,7 @@ case WM_IME_REQUEST:
 | `text_input_plugin.h` | 新增 `cursor_rect_`、`cursor_rect_valid_` 成员；声明 `GetCaretCursorRect()` | ~6 行 |
 | `text_input_plugin.cc` | 新增 `setCaretRect` 接收分支 + 末尾 Push 调用（Step 3a） | ~22 行 |
 | `text_input_plugin.cc` | 新增 `GetCaretCursorRect()` 方法（Step 3b，含 transform）| ~12 行 |
-| `window_binding_handler_delegate.h` | 新增 `OnCaretRectForImeUpdated` 虚方法（Step 3c） | ~2 行 |
+| `window_binding_handler.h` | 新增 `OnCaretRectForImeUpdated` 纯虚方法（Step 3c） | ~2 行 |
 | `flutter_windows_view.h` | 声明 `OnCaretRectForImeUpdated` override（Step 3c） | ~1 行 |
 | `flutter_windows_view.cc` | 实现转发（Step 3c） | ~3 行 |
 | `flutter_window.h` | 新增 `ime_caret_rect_` 成员；声明 `OnCaretRectForImeUpdated` override（Step 1、3c） | ~4 行 |
@@ -641,7 +648,7 @@ case WM_IME_REQUEST:
 
 | | archive/ENGINE_FIX.md（错误） | ENGINE_FIX_V2.md（正确） |
 |---|---|---|
-| 数据来源 | HIMC（基于 `setComposingRect` → offset=0，永远错误） | `setCaretRect`（真实光标位置，每帧准确） |
+| 数据来源 | HIMC（基于 `setMarkedTextRect` → offset=0，永远错误） | `setCaretRect`（真实光标位置，每帧准确） |
 | 需要 Fix #1（去守卫） | 是（但治标不治本） | **否** |
 | 修改 `text_input_manager.cc` | 是 | **否** |
 | 修改 `text_input_plugin.cc` | 否 | **是**（增加 `setCaretRect` 处理） |
@@ -681,7 +688,7 @@ case WM_IME_REQUEST:
 | `packages/flutter/lib/src/widgets/editable_text.dart` | 4935–4943 | `_updateCaretRectIfNeeded`：每帧发真实光标**局部坐标**（未做变换） |
 | `packages/flutter/lib/src/services/text_input.dart` | 2526–2533 | `setCaretRect` 实现：直接发送局部坐标 `{x, y, width, height}` |
 | `lib/flutter_windows_ime_helper.dart` | 57–63 | 插件 Dart 侧：取同样的局部坐标后**先做 `getTransformTo(null)` 变换**再发送 |
-| `shell/platform/windows/text_input_plugin.cc` | 349–370 | 接收 `setComposingRect`，调用 `GetCursorRect()` |
+| `shell/platform/windows/text_input_plugin.cc` | 349–370 | 接收 `setMarkedTextRect`（Dart API 叫 `setComposingRect`），调用 `GetCursorRect()` |
 | `shell/platform/windows/text_input_plugin.cc` | 371–403 | 接收 `setEditableSizeAndTransform`，存入 `editabletext_transform_` |
 | `shell/platform/windows/text_input_plugin.cc` | 413–422 | `GetCursorRect()`：对 `composing_rect_` 应用 `editabletext_transform_`（引擎修复的 `GetCaretCursorRect()` 须照此实现） |
 | `shell/platform/windows/flutter_window.cc` | 259–264 | `OnCursorRectUpdated()`：逻辑 → 物理像素（Step 3c 的 `OnCaretRectForImeUpdated()` 采用同样方式） |
